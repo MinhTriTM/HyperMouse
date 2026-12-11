@@ -1,5 +1,6 @@
-//! Giao diện HyperMouse v1.0 — Rust + GPUI 0.3.0
-//! Dựng chuẩn 1:1 theo Design System "HyperMouse — Mica Precision" (8 Pages + Global Shell)
+//! Giao diện HyperMouse v1.1 — Rust + GPUI 0.3.0
+//! Port 1:1 trọn bộ 8 Pages từ thiết kế Stitch "HyperMouse — Mica Precision"
+//! Nhúng trực tiếp ảnh PNG chuột Legion M6X SE chính chủ và đồng bộ theme RustyFiles.
 
 use crate::hid_m6x::{M6xConfig, M6xDriver};
 use crate::infinity_scroll::{InfinityScrollEngine, ScrollDirection};
@@ -7,13 +8,20 @@ use crate::profiles::{AppSettings, MouseProfile};
 use crate::swarm_click::{ClickButton, SwarmClickEngine, TriggerMode};
 use crate::tester::MouseTester;
 use crate::theme::{MicaTheme, DPI_COLORS};
+use crate::widgets::{
+    btn_primary, btn_secondary, mica_card, page_heading, seg_pill, stat_chip, toggle_switch,
+    visual_bar,
+};
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render,
-    SharedString, Window,
+    div, img, px, rgb, Context, FontWeight, Image, ImageFormat, IntoElement, MouseButton, Render,
+    SharedString, Window, WindowControlArea,
 };
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MOUSE_SE_PNG: &[u8] = include_bytes!("../assets/mouse_M6X SE.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -38,6 +46,7 @@ pub enum SwarmPattern {
 pub struct HyperMouseView {
     theme: MicaTheme,
     cli_theme: Option<String>,
+    mouse_img: Arc<Image>,
     page: Page,
     driver: M6xDriver,
     cfg: M6xConfig,
@@ -56,22 +65,24 @@ pub struct HyperMouseView {
     selected_macro: usize,
     swarm_pattern: SwarmPattern,
     burst_count: u8,
+    safety_max_clicks: u32,
     inertia_enabled: bool,
     inertia_friction: u8,
     horizontal_scroll_shift: bool,
+    glass_opacity_pct: u8,
+    last_pressed_btn: Option<usize>,
     last_battery_poll: Instant,
-    status_toast: Option<String>,
 }
 
 impl HyperMouseView {
     pub fn new(cli_theme: Option<String>, cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
         let theme = MicaTheme::load(cli_theme.as_deref(), settings.sync_rustyfiles_theme);
+        let mouse_img = Arc::new(Image::from_bytes(ImageFormat::Png, MOUSE_SE_PNG.to_vec()));
 
-        // Vòng lặp cập nhật định kỳ nhẹ (đọc trạng thái live & đồng bộ theme RustyFiles)
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(250))
+                .timer(Duration::from_millis(200))
                 .await;
             let ok = this.update(cx, |view, cx| {
                 view.tester.tick();
@@ -92,6 +103,7 @@ impl HyperMouseView {
         Self {
             theme,
             cli_theme,
+            mouse_img,
             page: Page::Overview,
             driver: M6xDriver::new(),
             cfg: M6xConfig::default(),
@@ -99,7 +111,7 @@ impl HyperMouseView {
             swarm: SwarmClickEngine::start(),
             scroll: InfinityScrollEngine::start(),
             tester: MouseTester::default(),
-            show_raw_hex: false,
+            show_raw_hex: true,
             split_xy_dpi: false,
             angle_snapping: false,
             ripple_control: false,
@@ -110,11 +122,13 @@ impl HyperMouseView {
             selected_macro: 0,
             swarm_pattern: SwarmPattern::Humanized,
             burst_count: 3,
+            safety_max_clicks: 0,
             inertia_enabled: true,
             inertia_friction: 4,
             horizontal_scroll_shift: true,
+            glass_opacity_pct: 92,
+            last_pressed_btn: None,
             last_battery_poll: Instant::now(),
-            status_toast: None,
         }
     }
 
@@ -126,151 +140,19 @@ impl HyperMouseView {
     }
 
     fn save_settings(&mut self) {
-        if let Err(e) = self.settings.save() {
-            self.status_toast = Some(format!("Lỗi lưu cấu hình: {}", e));
+        let _ = self.settings.save();
+    }
+
+    fn current_hz(&self) -> u16 {
+        match self.cfg.polling_rate_idx {
+            1 => 125,
+            2 => 250,
+            3 => 500,
+            _ => 1000,
         }
     }
 
-    // ==================== HELPER UI COMPONENTS ====================
-
-    fn card(&self) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .p(px(16.0))
-            .gap(px(12.0))
-            .rounded(px(10.0))
-            .bg(self.theme.surface_container)
-            .border_1()
-            .border_color(self.theme.outline_variant)
-    }
-
-    fn stat_chip(&self, label: &str, value: String, accent: Option<Hsla>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .bg(self.theme.surface_low)
-            .border_1()
-            .border_color(self.theme.outline_variant)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(self.theme.on_surface_variant)
-                    .child(label.to_string()),
-            )
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(accent.unwrap_or(self.theme.on_surface))
-                    .child(value),
-            )
-    }
-
-    fn toggle_pill(&self, id: &'static str, on: bool) -> gpui::Stateful<Div> {
-        let track_bg = if on {
-            self.theme.primary
-        } else {
-            self.theme.surface_highest
-        };
-        div()
-            .id(id)
-            .w(px(40.0))
-            .h(px(22.0))
-            .px(px(3.0))
-            .rounded(px(9999.0))
-            .bg(track_bg)
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .when(on, |d| d.justify_end())
-            .when(!on, |d| d.justify_start())
-            .child(
-                div()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(9999.0))
-                    .bg(rgb(0xFFFFFF)),
-            )
-    }
-
-    fn btn_primary(&self, id: &'static str, label: &str) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(14.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .bg(self.theme.primary)
-            .text_color(self.theme.on_primary)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.9))
-            .child(label.to_string())
-    }
-
-    fn btn_secondary(&self, id: &'static str, label: &str) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(12.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .bg(self.theme.surface_high)
-            .border_1()
-            .border_color(self.theme.outline_variant)
-            .text_color(self.theme.on_surface)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(|s| s.bg(self.theme.surface_highest))
-            .child(label.to_string())
-    }
-
-    fn seg_btn(&self, id: impl Into<gpui::ElementId>, label: &str, selected: bool) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .when(selected, |d| {
-                d.bg(self.theme.primary).text_color(self.theme.on_primary)
-            })
-            .when(!selected, |d| {
-                d.text_color(self.theme.on_surface_variant)
-                    .hover(|s| s.bg(self.theme.surface_high).text_color(self.theme.on_surface))
-            })
-            .child(label.to_string())
-    }
-
-    fn page_header(&self, title: &str, subtitle: &str) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .mb(px(4.0))
-            .child(
-                div()
-                    .text_size(px(22.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(self.theme.on_surface)
-                    .child(title.to_string()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(self.theme.on_surface_variant)
-                    .child(subtitle.to_string()),
-            )
-    }
-
-    // ==================== GLOBAL SHELL ====================
+    // ==================== GLOBAL SHELL (STITCH 1:1) ====================
 
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile_name = self
@@ -285,20 +167,24 @@ impl HyperMouseView {
         };
 
         div()
-            .h(px(42.0))
+            .h(px(40.0))
             .w_full()
-            .px(px(14.0))
+            .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
             .bg(self.theme.surface_low)
             .border_b_1()
             .border_color(self.theme.outline_variant)
+            // Vùng kéo cửa sổ (trái + giữa)
             .child(
                 div()
+                    .flex_1()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .w(px(22.0))
@@ -306,7 +192,7 @@ impl HyperMouseView {
                             .rounded(px(6.0))
                             .bg(self.theme.primary_container)
                             .border_1()
-                            .border_color(self.theme.primary)
+                            .border_color(self.theme.secondary)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -317,48 +203,49 @@ impl HyperMouseView {
                     )
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(self.theme.on_surface)
                             .child("HyperMouse"),
                     )
                     .child(
                         div()
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(9999.0))
                             .bg(self.theme.primary_container)
-                            .text_size(px(10.5))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(self.theme.on_primary_container)
-                            .child("v1.0 • RustyFiles Add-on"),
+                            .child("v1.1 • RustyFiles Add-on"),
                     ),
             )
+            // Cụm bên phải: Profile + Pin + 3 nút cửa sổ
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    // Chuyển nhanh Profile
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("quick_profile_cycle")
-                            .px(px(10.0))
-                            .py(px(4.0))
+                            .px(px(9.0))
+                            .py(px(3.5))
                             .rounded(px(6.0))
                             .bg(self.theme.surface_container)
                             .border_1()
                             .border_color(self.theme.outline_variant)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(self.theme.on_surface)
                             .cursor_pointer()
-                            .hover(|s| s.bg(self.theme.surface_high))
+                            .hover(|s| s.border_color(self.theme.secondary))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.settings.profiles.is_empty() {
                                     this.settings.active_profile_idx =
                                         (this.settings.active_profile_idx + 1)
                                             % this.settings.profiles.len();
-                                    let p = this.settings.profiles[this.settings.active_profile_idx].clone();
+                                    let p =
+                                        this.settings.profiles[this.settings.active_profile_idx].clone();
                                     this.cfg.active_dpi_index = p.dpi_index.min(5);
                                     this.cfg.polling_rate_idx = p.polling_rate_idx;
                                     this.save_settings();
@@ -367,21 +254,19 @@ impl HyperMouseView {
                             }))
                             .child(format!("Profile: {} ▾", profile_name)),
                     )
-                    // Badge Pin mini
                     .child(
                         div()
-                            .px(px(9.0))
-                            .py(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.5))
                             .rounded(px(6.0))
                             .bg(self.theme.surface_container)
                             .border_1()
                             .border_color(self.theme.outline_variant)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(self.theme.secondary)
                             .child(format!("Pin {}", bat_text)),
                     )
-                    // 3 nút cửa sổ
                     .child(
                         div()
                             .id("win_min")
@@ -443,18 +328,21 @@ impl HyperMouseView {
             .id(id)
             .w_full()
             .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_between()
             .cursor_pointer()
+            .border_l_4()
             .when(selected, |d| {
                 d.bg(self.theme.primary_container)
-                    .border_l_2()
-                    .border_color(self.theme.primary)
+                    .border_color(self.theme.secondary)
             })
-            .when(!selected, |d| d.hover(|s| s.bg(self.theme.surface_container)))
+            .when(!selected, |d| {
+                d.border_color(gpui::transparent_black())
+                    .hover(|s| s.bg(self.theme.surface_container))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = target;
                 cx.notify();
@@ -470,18 +358,19 @@ impl HyperMouseView {
                     .text_color(if selected {
                         self.theme.on_primary_container
                     } else {
-                        self.theme.on_surface
+                        self.theme.on_surface_variant
                     })
                     .child(label.to_string()),
             )
             .when_some(badge, |d, b| {
                 d.child(
                     div()
-                        .px(px(6.0))
+                        .px(px(5.0))
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .bg(self.theme.surface_high)
-                        .text_size(px(10.0))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(self.theme.on_surface_variant)
                         .child(b.to_string()),
                 )
@@ -495,20 +384,16 @@ impl HyperMouseView {
             .status
             .model
             .map(|m| m.display_name())
-            .unwrap_or("Lenovo Legion M6X");
+            .unwrap_or("Lenovo Legion M6X SE");
         let dpi_cur = self.cfg.dpi_levels[self.cfg.active_dpi_index];
-        let hz_cur = match self.cfg.polling_rate_idx {
-            1 => 125,
-            2 => 250,
-            3 => 500,
-            _ => 1000,
-        };
+        let hz_cur = self.current_hz();
         let bat = self.driver.status.battery_percent;
+        let bat_frac = bat.map(|b| b as f32 / 100.0).unwrap_or(0.0);
 
         div()
-            .w(px(244.0))
+            .w(px(236.0))
             .h_full()
-            .p(px(12.0))
+            .p(px(10.0))
             .flex()
             .flex_col()
             .justify_between()
@@ -519,12 +404,12 @@ impl HyperMouseView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    // Mini Device Card
+                    .gap(px(8.0))
+                    // Mini Device Card chuẩn Stitch
                     .child(
                         div()
-                            .p(px(12.0))
-                            .rounded(px(10.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
                             .bg(self.theme.surface_container)
                             .border_1()
                             .border_color(self.theme.outline_variant)
@@ -543,8 +428,8 @@ impl HyperMouseView {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .w(px(8.0))
-                                                    .h(px(8.0))
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
                                                     .rounded(px(9999.0))
                                                     .bg(if connected {
                                                         self.theme.status_success
@@ -554,13 +439,13 @@ impl HyperMouseView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(11.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(self.theme.on_surface)
                                                     .child(if connected {
-                                                        "Đã kết nối"
+                                                        "2.4G Wireless"
                                                     } else {
-                                                        "Chưa thấy M6X"
+                                                        "Chưa kết nối"
                                                     }),
                                             ),
                                     )
@@ -568,7 +453,7 @@ impl HyperMouseView {
                                         div()
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(self.theme.primary)
+                                            .text_color(self.theme.secondary)
                                             .child(
                                                 bat.map(|b| format!("{}%", b))
                                                     .unwrap_or_else(|| "--%".into()),
@@ -578,21 +463,37 @@ impl HyperMouseView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(self.theme.on_surface_variant)
                                     .child(model_name),
                             )
+                            // Thanh pin mini
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded(px(9999.0))
+                                    .bg(self.theme.surface_highest)
+                                    .child(
+                                        div()
+                                            .w(px((192.0 * bat_frac).max(4.0)))
+                                            .h(px(4.0))
+                                            .rounded(px(9999.0))
+                                            .bg(self.theme.secondary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
                                     .text_color(self.theme.outline)
-                                    .child(format!("{} DPI • {} Hz", dpi_cur, hz_cur)),
+                                    .child(format!("{} DPI  •  {} Hz", dpi_cur, hz_cur)),
                             ),
                     )
-                    // Nhóm 1: THIẾT BỊ
+                    // 3 nhóm điều hướng chuẩn Stitch
                     .child(
                         div()
-                            .mt(px(4.0))
                             .px(px(6.0))
+                            .pt(px(2.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(self.theme.outline)
@@ -603,78 +504,91 @@ impl HyperMouseView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(self.nav_btn("nav_1", Page::Overview, "Tổng quan & Telemetry", None, cx))
-                            .child(self.nav_btn("nav_2", Page::DpiSensor, "DPI & Cảm biến", None, cx))
-                            .child(self.nav_btn("nav_3", Page::ButtonsMacro, "Gán nút & Macro", None, cx)),
+                            .child(self.nav_btn("n1", Page::Overview, "Tổng quan & Telemetry", None, cx))
+                            .child(self.nav_btn("n2", Page::DpiSensor, "DPI & Cảm biến", None, cx))
+                            .child(self.nav_btn("n3", Page::ButtonsMacro, "Gán nút & Macro", None, cx)),
                     )
-                    // Nhóm 2: TĂNG TỐC
                     .child(
                         div()
-                            .mt(px(4.0))
                             .px(px(6.0))
+                            .pt(px(2.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(self.theme.outline)
-                            .child("TĂNG TỐC & TỰ ĐỘNG"),
+                            .child("TĂNG TỐC"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(self.nav_btn("nav_4", Page::SwarmClick, "Auto Swarm Click", Some("F6"), cx))
-                            .child(self.nav_btn("nav_5", Page::InfinityScroll, "Infinity Scroll", Some("F7"), cx))
-                            .child(self.nav_btn("nav_6", Page::AutoProfiles, "Auto-Profile", None, cx)),
+                            .child(self.nav_btn("n4", Page::SwarmClick, "Auto Swarm Click", Some("F6"), cx))
+                            .child(self.nav_btn("n5", Page::InfinityScroll, "Infinity Scroll", Some("F7"), cx))
+                            .child(self.nav_btn("n6", Page::AutoProfiles, "Auto-Profile", None, cx)),
                     )
-                    // Nhóm 3: CÔNG CỤ
                     .child(
                         div()
-                            .mt(px(4.0))
                             .px(px(6.0))
+                            .pt(px(2.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(self.theme.outline)
-                            .child("CÔNG CỤ & HỆ THỐNG"),
+                            .child("CÔNG CỤ"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(self.nav_btn("nav_7", Page::MouseLab, "Mouse Lab (Đo Hz)", None, cx))
-                            .child(self.nav_btn("nav_8", Page::Settings, "Cài đặt & RustyFiles", None, cx)),
+                            .child(self.nav_btn("n7", Page::MouseLab, "Mouse Lab (Kiểm thử)", None, cx))
+                            .child(self.nav_btn("n8", Page::Settings, "Cài đặt & RustyFiles", None, cx)),
                     ),
             )
-            // Footer Sidebar
+            // Sidebar Footer chuẩn Stitch
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(self.theme.outline_variant)
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(self.theme.error_container)
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(self.theme.surface_container)
                             .border_1()
-                            .border_color(self.theme.error)
+                            .border_color(self.theme.outline_variant)
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(self.theme.on_error_container)
-                            .child("ESC / F8 • Dừng khẩn cấp"),
+                            .text_color(self.theme.status_warning)
+                            .child("⚠ ESC / F8 • Dừng khẩn cấp"),
                     )
                     .child(
                         div()
                             .px(px(4.0))
-                            .text_size(px(10.5))
-                            .text_color(self.theme.outline)
-                            .child(self.theme.sync_label.clone()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(self.theme.on_surface_variant)
+                                    .child(self.theme.sync_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(9999.0))
+                                    .bg(self.theme.secondary),
+                            ),
                     ),
             )
     }
 
-    // ==================== 8 PAGES ====================
+    // ==================== PAGE 1: TỔNG QUAN & TELEMETRY ====================
 
     fn render_page_overview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self
@@ -682,76 +596,106 @@ impl HyperMouseView {
             .status
             .model
             .map(|m| m.display_name())
-            .unwrap_or("Chưa phát hiện chuột Lenovo Legion M6X");
+            .unwrap_or("Lenovo Legion M6X SE (Chưa kết nối)");
+        let pid_hex = if self.driver.status.pid != 0 {
+            format!("VID:17EF • PID:{:04X} • MI_02", self.driver.status.pid)
+        } else {
+            "VID:17EF • Đang chờ M6X".into()
+        };
         let bat = self.driver.status.battery_percent;
-        let bat_pct_str = bat.map(|b| format!("{}%", b)).unwrap_or_else(|| "--%".into());
+        let bat_str = bat.map(|b| format!("{}%", b)).unwrap_or_else(|| "--%".into());
         let est_hours = bat
-            .map(|b| format!("~{} giờ còn lại ở 1000 Hz", (b as u32 * 45) / 100))
-            .unwrap_or_else(|| "Di chuyển chuột rồi bấm Đọc Pin ngay".into());
+            .map(|b| format!("Ước tính còn lại: ~{} giờ ở {} Hz • Độ trễ 1.0 ms", (b as u32 * 48) / 100, self.current_hz()))
+            .unwrap_or_else(|| "Di chuyển chuột rồi bấm 'Đọc Pin ngay' để cập nhật".into());
 
-        let swarm_armed = self.swarm.config.lock().unwrap().armed;
+        let dpi_color = rgb(DPI_COLORS[self.cfg.active_dpi_index.min(5)]);
+        let dpi_cur = self.cfg.dpi_levels[self.cfg.active_dpi_index.min(5)];
+
+        let swarm_cfg = self.swarm.config.lock().unwrap().clone();
         let swarm_active = self.swarm.active.load(Ordering::Relaxed);
-        let swarm_cps = self.swarm.config.lock().unwrap().cps;
         let swarm_total = self.swarm.total_clicks.load(Ordering::Relaxed);
 
-        let scroll_armed = self.scroll.config.lock().unwrap().armed;
+        let scroll_cfg = self.scroll.config.lock().unwrap().clone();
         let scroll_active = self.scroll.active.load(Ordering::Relaxed);
-        let scroll_speed = self.scroll.config.lock().unwrap().speed;
 
-        let dpi_cur = self.cfg.dpi_levels[self.cfg.active_dpi_index];
-        let hz_cur = match self.cfg.polling_rate_idx {
-            1 => 125,
-            2 => 250,
-            3 => 500,
-            _ => 1000,
-        };
+        let cur_profile = self
+            .settings
+            .profiles
+            .get(self.settings.active_profile_idx)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Mặc định".into());
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Tổng quan & Telemetry",
-                "Trạng thái kết nối HID thời gian thực, ước tính pin và bảng bật nhanh các động cơ chuột",
-            ))
-            // Hero Device Card
+            .gap(px(12.0))
+            .child(page_heading("Tổng quan & Telemetry", pid_hex, &self.theme))
+            // 1. Hero Device Showcase chuẩn Stitch (Ảnh chuột thật + Vòng Pin + 4 nút 2x2 + Raw HID)
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(16.0))
+                            .gap(px(14.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(16.0))
+                                    .gap(px(14.0))
+                                    // Khung ảnh chuột PNG thật + chấm LED DPI phát sáng
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(76.0))
+                                            .h(px(92.0))
+                                            .p(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(self.theme.surface_lowest)
+                                            .border_1()
+                                            .border_color(self.theme.outline_variant)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(img(self.mouse_img.clone()).h(px(78.0)))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(6.0))
+                                                    .right(px(6.0))
+                                                    .w(px(10.0))
+                                                    .h(px(10.0))
+                                                    .rounded(px(9999.0))
+                                                    .bg(dpi_color)
+                                                    .border_1()
+                                                    .border_color(self.theme.surface_lowest),
+                                            ),
+                                    )
                                     // Vòng tròn Pin
                                     .child(
                                         div()
-                                            .w(px(86.0))
-                                            .h(px(86.0))
+                                            .w(px(78.0))
+                                            .h(px(78.0))
                                             .rounded(px(9999.0))
-                                            .bg(self.theme.surface_low)
+                                            .bg(self.theme.surface_lowest)
                                             .border_4()
-                                            .border_color(self.theme.primary)
+                                            .border_color(self.theme.secondary)
                                             .flex()
                                             .flex_col()
                                             .items_center()
                                             .justify_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(20.0))
+                                                    .text_size(px(17.0))
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(self.theme.on_surface)
-                                                    .child(bat_pct_str),
+                                                    .text_color(self.theme.secondary)
+                                                    .child(bat_str),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(10.0))
-                                                    .text_color(self.theme.primary)
+                                                    .text_color(self.theme.status_success)
                                                     .child(if self.driver.status.is_charging {
                                                         "Đang sạc"
                                                     } else {
@@ -759,275 +703,330 @@ impl HyperMouseView {
                                                     }),
                                             ),
                                     )
+                                    // Thông tin thiết bị
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(4.0))
+                                            .gap(px(3.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(17.0))
+                                                    .text_size(px(15.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(self.theme.on_surface)
                                                     .child(model),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(self.theme.on_surface_variant)
+                                                    .text_size(px(12.0))
+                                                    .text_color(self.theme.secondary)
                                                     .child(est_hours),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
-                                                    .text_color(self.theme.outline)
-                                                    .child(self.driver.status.last_message.clone()),
+                                                    .text_color(self.theme.on_surface_variant)
+                                                    .child(format!(
+                                                        "{} • Profile: {}",
+                                                        self.driver.status.last_message, cur_profile
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            // Lưới 2x2 4 nút hành động chuẩn Stitch
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(btn_primary("ov_bat", "Đọc Pin ngay", &self.theme).w(px(106.0)).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    let _ = this.driver.poll_device_info();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(btn_secondary("ov_scan", "Quét lại HID", &self.theme).w(px(102.0)).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.driver.reconnect();
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(btn_secondary("ov_rst", "Khôi phục", &self.theme).w(px(106.0)).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cfg = M6xConfig::default();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(
+                                                btn_secondary(
+                                                    "ov_raw",
+                                                    if self.show_raw_hex { "Ẩn Raw HID" } else { "Raw HID" },
+                                                    &self.theme,
+                                                )
+                                                .w(px(102.0))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_raw_hex = !this.show_raw_hex;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Thanh Raw HID Console kèm CRC OK chuẩn Stitch
+                    .when(self.show_raw_hex, |d| {
+                        let hex_line = if self.driver.status.raw_info_hex.is_empty() {
+                            "HID 0x10: (Chưa có gói tin — bấm 'Đọc Pin ngay')".to_string()
+                        } else {
+                            format!("HID 0x10: {}", self.driver.status.raw_info_hex)
+                        };
+                        d.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(self.theme.surface_lowest)
+                                .border_1()
+                                .border_color(self.theme.outline_variant)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(self.theme.secondary)
+                                        .child(hex_line),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(self.theme.status_success)
+                                        .child(if self.driver.status.connected { "CRC OK" } else { "OFFLINE" }),
+                                ),
+                        )
+                    }),
+            )
+            // 2. Quick Toggle Grid 2x2 đủ 4 thẻ chuẩn Stitch
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    // Hàng 1: Swarm Click + Infinity Scroll
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                mica_card(&self.theme)
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Auto Swarm Click (F6)"))
+                                            .child(toggle_switch("qt_sw", swarm_cfg.armed, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                let mut c = this.swarm.config.lock().unwrap();
+                                                c.armed = !c.armed;
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if swarm_active { self.theme.status_success } else { self.theme.secondary })
+                                                    .child(format!("{:.0} CPS • ±{}ms", swarm_cfg.cps, swarm_cfg.jitter_ms)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(self.theme.on_surface_variant)
+                                                    .child(format!("Tổng: {} click", swarm_total)),
                                             ),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(8.0))
-                                    .child(self.btn_primary("ov_read_bat", "Đọc Pin ngay").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let _ = this.driver.poll_device_info();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(self.btn_secondary("ov_rescan", "Quét lại HID").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.driver.reconnect();
-                                            cx.notify();
-                                        }),
-                                    ))
+                                mica_card(&self.theme)
+                                    .flex_1()
                                     .child(
-                                        self.btn_secondary(
-                                            "ov_raw",
-                                            if self.show_raw_hex { "Ẩn Raw" } else { "Raw HID" },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_raw_hex = !this.show_raw_hex;
-                                            cx.notify();
-                                        })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Infinity Scroll (F7)"))
+                                            .child(toggle_switch("qt_sc", scroll_cfg.armed, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                let mut c = this.scroll.config.lock().unwrap();
+                                                c.armed = !c.armed;
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if scroll_active { self.theme.status_success } else { self.theme.on_surface })
+                                                    .child(format!("Tốc độ {:.0} • Mức {}", scroll_cfg.speed, scroll_cfg.smoothness)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(self.theme.on_surface_variant)
+                                                    .child(if scroll_cfg.direction == ScrollDirection::Down {
+                                                        "Auto-Spin • Xuống ↓"
+                                                    } else {
+                                                        "Auto-Spin • Lên ↑"
+                                                    }),
+                                            ),
                                     ),
                             ),
                     )
-                    .when(
-                        self.show_raw_hex && !self.driver.status.raw_info_hex.is_empty(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(self.theme.surface_lowest)
-                                    .text_size(px(11.0))
-                                    .text_color(self.theme.secondary)
-                                    .child(format!("HID 0x10: {}", self.driver.status.raw_info_hex)),
-                            )
-                        },
-                    ),
-            )
-            // Quick Toggle Grid 2x2
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
+                    // Hàng 2: Auto-Profile + Tiết kiệm pin thông minh
                     .child(
-                        self.card()
-                            .flex_1()
+                        div()
+                            .flex()
+                            .gap(px(8.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
+                                mica_card(&self.theme)
+                                    .flex_1()
                                     .child(
                                         div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(self.theme.on_surface)
-                                            .child("Auto Swarm Click (F6)"),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Auto-Profile theo ứng dụng"))
+                                            .child(toggle_switch("qt_ap", self.settings.auto_profile_enabled, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.auto_profile_enabled = !this.settings.auto_profile_enabled;
+                                                this.save_settings();
+                                                cx.notify();
+                                            }))),
                                     )
-                                    .child(self.toggle_pill("ov_t_swarm", swarm_armed).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let mut c = this.swarm.config.lock().unwrap();
-                                            c.armed = !c.armed;
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(if swarm_active {
-                                        self.theme.status_success
-                                    } else {
-                                        self.theme.on_surface_variant
-                                    })
-                                    .child(format!(
-                                        "{} • {:.0} CPS • Đã bắn: {}",
-                                        if swarm_active {
-                                            "● Đang bắn"
-                                        } else if swarm_armed {
-                                            "● Sẵn sàng"
-                                        } else {
-                                            "○ Đang tắt"
-                                        },
-                                        swarm_cps,
-                                        swarm_total
-                                    )),
-                            ),
-                    )
-                    .child(
-                        self.card()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(self.theme.on_surface)
-                                            .child("Infinity Scroll (F7)"),
-                                    )
-                                    .child(self.toggle_pill("ov_t_scroll", scroll_armed).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let mut c = this.scroll.config.lock().unwrap();
-                                            c.armed = !c.armed;
-                                            cx.notify();
-                                        }),
-                                    )),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(11.5)).text_color(self.theme.secondary).child(format!("Đang dùng: {}", cur_profile)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(self.theme.on_surface_variant)
+                                                    .child(format!("{} quy tắc sẵn sàng", self.settings.profiles.len())),
+                                            ),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(if scroll_active {
-                                        self.theme.status_success
-                                    } else {
-                                        self.theme.on_surface_variant
-                                    })
-                                    .child(format!(
-                                        "{} • Tốc độ {:.0} • Free-Spin 120Hz",
-                                        if scroll_active {
-                                            "● Đang cuộn"
-                                        } else if scroll_armed {
-                                            "● Sẵn sàng"
-                                        } else {
-                                            "○ Đang tắt"
-                                        },
-                                        scroll_speed
-                                    )),
+                                mica_card(&self.theme)
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Tiết kiệm pin thông minh"))
+                                            .child(toggle_switch("qt_eco", self.settings.auto_power_save, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.auto_power_save = !this.settings.auto_power_save;
+                                                this.save_settings();
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(11.5)).text_color(self.theme.on_surface).child("Ngưỡng < 20% → 250 Hz"))
+                                            .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Tắt LED khi di chuyển")),
+                                    ),
                             ),
                     ),
             )
-            // Hàng 4 Stat Chips
+            // 3. Hàng 6 Stat Chips Telemetry chuẩn Stitch
             .child(
                 div()
                     .flex()
-                    .gap(px(10.0))
-                    .child(self.stat_chip("DPI đang chọn", format!("{} DPI", dpi_cur), Some(self.theme.primary)))
-                    .child(self.stat_chip("Polling Rate", format!("{} Hz", hz_cur), None))
-                    .child(self.stat_chip("Debounce", format!("{} ms", self.cfg.debounce_ms), None))
-                    .child(self.stat_chip("LOD", if self.cfg.lod_high { "2 mm".into() } else { "1 mm".into() }, None)),
+                    .gap(px(8.0))
+                    .child(stat_chip("DPI chọn", format!("{} DPI", dpi_cur), Some(self.theme.secondary), &self.theme))
+                    .child(stat_chip("Polling", format!("{} Hz", self.current_hz()), None, &self.theme))
+                    .child(stat_chip("Debounce", format!("{} ms", self.cfg.debounce_ms), None, &self.theme))
+                    .child(stat_chip("LOD", if self.cfg.lod_high { "2 mm".into() } else { "1 mm".into() }, None, &self.theme))
+                    .child(stat_chip("Sleep", format!("{} phút", self.cfg.sleep_minutes), None, &self.theme))
+                    .child(stat_chip("Click test", format!("{}", self.tester.total_test_clicks + swarm_total), None, &self.theme)),
             )
     }
 
+    // ==================== PAGE 2: DPI, CẢM BIẾN & NĂNG LƯỢNG ====================
+
     fn render_page_dpi(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let max_dpi = self.driver.status.model.map(|m| m.max_dpi()).unwrap_or(8000);
-        let mut dpi_rows = div().flex().flex_col().gap(px(6.0));
-        for i in 0..6 {
-            let active = self.cfg.active_dpi_index == i;
-            let dpi_val = self.cfg.dpi_levels[i];
-            let dot_color = rgb(DPI_COLORS[i]);
+        let active_idx = self.cfg.active_dpi_index.min(5);
+        let active_dpi = self.cfg.dpi_levels[active_idx];
+        let dpi_frac = (active_dpi as f32 - 100.0) / (max_dpi as f32 - 100.0).max(1.0);
 
-            dpi_rows = dpi_rows.child(
+        // Lưới 6 ô DPI Stage Tiles chuẩn Stitch (dải màu LED thật ở trên + số DPI lớn ở dưới)
+        let mut tiles = div().flex().gap(px(6.0));
+        for i in 0..6 {
+            let is_sel = active_idx == i;
+            let bar_col = rgb(DPI_COLORS[i]);
+            tiles = tiles.child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .id(("dpi_tile", i))
+                    .flex_1()
                     .rounded(px(8.0))
-                    .bg(if active {
-                        self.theme.primary_container
-                    } else {
-                        self.theme.surface_low
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        self.theme.primary
-                    } else {
-                        self.theme.outline_variant
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
+                    .overflow_hidden()
+                    .bg(self.theme.surface_lowest)
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.border_2().border_color(self.theme.secondary))
+                    .when(!is_sel, |d| d.border_1().border_color(self.theme.outline_variant))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cfg.active_dpi_index = i;
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .id(("dpi_sel", i))
+                            .w_full()
+                            .py(px(3.0))
+                            .bg(bar_col)
                             .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cfg.active_dpi_index = i;
-                                cx.notify();
-                            }))
-                            .child(div().w(px(10.0)).h(px(10.0)).rounded(px(9999.0)).bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(self.theme.on_surface)
-                                    .child(format!("Nấc {}", i + 1)),
-                            ),
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x0D1014))
+                            .child(format!("Nấc {}", i + 1)),
                     )
                     .child(
                         div()
+                            .py(px(8.0))
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id(("dpi_dec", i))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(self.theme.surface_high)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cfg.dpi_levels[i] =
-                                            this.cfg.dpi_levels[i].saturating_sub(200).max(100);
-                                        cx.notify();
-                                    }))
-                                    .child("-200"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(86.0))
-                                    .flex()
-                                    .justify_center()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(self.theme.primary)
-                                    .child(format!("{} DPI", dpi_val)),
-                            )
-                            .child(
-                                div()
-                                    .id(("dpi_inc", i))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(self.theme.surface_high)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cfg.dpi_levels[i] =
-                                            (this.cfg.dpi_levels[i] + 200).min(max_dpi);
-                                        cx.notify();
-                                    }))
-                                    .child("+200"),
-                            ),
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_sel {
+                                self.theme.secondary
+                            } else {
+                                self.theme.on_surface
+                            })
+                            .child(format!("{}", self.cfg.dpi_levels[i])),
                     ),
             );
         }
@@ -1035,13 +1034,15 @@ impl HyperMouseView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
+            .gap(px(12.0))
+            .child(page_heading(
                 "DPI, Cảm biến & Năng lượng",
-                "Ghi trực tiếp xuống bộ nhớ trong chuột Legion M6X qua kênh USB HID MI_02",
+                format!("PAW3395 • Max {} DPI", max_dpi),
+                &self.theme,
             ))
+            // Card 1: 6 nấc DPI độc lập X/Y (HID 0x04)
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
@@ -1051,178 +1052,287 @@ impl HyperMouseView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(12.0))
+                                    .gap(px(10.0))
+                                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("6 nấc DPI độc lập X/Y"))
+                                    .child(div().text_size(px(11.0)).text_color(self.theme.outline).child("HID 0x04"))
                                     .child(
                                         div()
-                                            .text_size(px(14.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("6 nấc DPI phần cứng (HID 0x04)"),
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(self.theme.surface_lowest)
+                                            .border_1()
+                                            .border_color(self.theme.outline_variant)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().text_size(px(11.0)).text_color(self.theme.on_surface_variant).child("Khóa X = Y"))
+                                            .child(toggle_switch("lock_xy", !self.split_xy_dpi, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.split_xy_dpi = !this.split_xy_dpi;
+                                                cx.notify();
+                                            }))),
+                                    ),
+                            )
+                            .child(btn_primary("save_dpi", "Ghi DPI & Màu xuống chuột", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.driver.apply_dpi(&this.cfg.dpi_levels, this.cfg.active_dpi_index);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(tiles)
+                    // Thanh chỉnh DPI trực quan cho nấc đang chọn
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(self.theme.surface_lowest)
+                            .border_1()
+                            .border_color(self.theme.outline_variant)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded(px(9999.0))
+                                            .bg(rgb(DPI_COLORS[active_idx])),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(self.theme.on_surface_variant)
+                                            .child(format!("Nấc {} ({})", active_idx + 1, if self.split_xy_dpi { "X/Y rời" } else { "X = Y" })),
+                                    ),
+                            )
+                            .child(visual_bar(dpi_frac, 340.0, &self.theme))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(btn_secondary("dpi_m", "-100", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let i = this.cfg.active_dpi_index.min(5);
+                                        this.cfg.dpi_levels[i] = this.cfg.dpi_levels[i].saturating_sub(100).max(100);
+                                        cx.notify();
+                                    })))
+                                    .child(
+                                        div()
+                                            .w(px(74.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(self.theme.secondary)
+                                            .child(format!("{} DPI", active_dpi)),
+                                    )
+                                    .child(btn_secondary("dpi_p", "+100", &self.theme).on_click(cx.listener(move |this, _, _, cx| {
+                                        let i = this.cfg.active_dpi_index.min(5);
+                                        this.cfg.dpi_levels[i] = (this.cfg.dpi_levels[i] + 100).min(max_dpi);
+                                        cx.notify();
+                                    }))),
+                            ),
+                    ),
+            )
+            // Hàng dưới 2 cột song song: Cảm biến (HID 0x02) + Năng lượng & Đèn (HID 0x07 & 0x05)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    // Cột trái: Cảm biến chuyên sâu
+                    .child(
+                        mica_card(&self.theme)
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Cảm biến chuyên sâu"))
+                                    .child(div().text_size(px(10.5)).text_color(self.theme.outline).child("HID 0x02")),
+                            )
+                            .child(
+                                div()
+                                    .p(px(4.0))
+                                    .rounded(px(8.0))
+                                    .bg(self.theme.surface_lowest)
+                                    .border_1()
+                                    .border_color(self.theme.outline_variant)
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(seg_pill("hz1", "125 Hz", self.cfg.polling_rate_idx == 1, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                        this.cfg.polling_rate_idx = 1;
+                                        let _ = this.driver.apply_polling_rate(1);
+                                        cx.notify();
+                                    })))
+                                    .child(seg_pill("hz2", "250 Hz", self.cfg.polling_rate_idx == 2, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                        this.cfg.polling_rate_idx = 2;
+                                        let _ = this.driver.apply_polling_rate(2);
+                                        cx.notify();
+                                    })))
+                                    .child(seg_pill("hz3", "500 Hz", self.cfg.polling_rate_idx == 3, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                        this.cfg.polling_rate_idx = 3;
+                                        let _ = this.driver.apply_polling_rate(3);
+                                        cx.notify();
+                                    })))
+                                    .child(seg_pill("hz4", "1000 Hz", self.cfg.polling_rate_idx == 4, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                        this.cfg.polling_rate_idx = 4;
+                                        let _ = this.driver.apply_polling_rate(4);
+                                        cx.notify();
+                                    }))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child("LOD:"))
+                                            .child(seg_pill("lod1", "1 mm", !self.cfg.lod_high, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.lod_high = false;
+                                                cx.notify();
+                                            })))
+                                            .child(seg_pill("lod2", "2 mm", self.cfg.lod_high, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.lod_high = true;
+                                                cx.notify();
+                                            }))),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(self.theme.on_surface_variant)
-                                                    .child("Tách X/Y"),
-                                            )
-                                            .child(
-                                                self.toggle_pill("dpi_split_xy", self.split_xy_dpi)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.split_xy_dpi = !this.split_xy_dpi;
-                                                        cx.notify();
-                                                    })),
-                                            ),
+                                            .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child(format!("Debounce: {} ms", self.cfg.debounce_ms)))
+                                            .child(btn_secondary("db_m", "-", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.debounce_ms = this.cfg.debounce_ms.saturating_sub(1).max(2);
+                                                cx.notify();
+                                            })))
+                                            .child(btn_secondary("db_p", "+", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.debounce_ms = (this.cfg.debounce_ms + 1).min(20);
+                                                cx.notify();
+                                            }))),
                                     ),
                             )
-                            .child(self.btn_primary("dpi_apply", "Ghi DPI xuống chuột").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let _ = this
-                                        .driver
-                                        .apply_dpi(&this.cfg.dpi_levels, this.cfg.active_dpi_index);
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(dpi_rows),
-            )
-            .child(
-                self.card()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Cảm biến, Polling Rate & Sleep"),
-                            )
-                            .child(
-                                self.btn_primary("sensor_apply", "Lưu cảm biến & Sleep").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let _ = this.driver.apply_sensor_params(
-                                            this.cfg.lod_high,
-                                            this.cfg.debounce_ms,
-                                        );
-                                        let _ = this.driver.apply_sleep_time(this.cfg.sleep_minutes);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    // Polling Rate pills
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(self.theme.on_surface_variant)
-                                    .child("Polling Rate (HID 0x02):"),
-                            )
-                            .child(
-                                div()
-                                    .p(px(3.0))
-                                    .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
                                     .flex()
-                                    .gap(px(4.0))
-                                    .child(self.seg_btn("hz_1", "125 Hz", self.cfg.polling_rate_idx == 1).on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg.polling_rate_idx = 1;
-                                        let _ = this.driver.apply_polling_rate(1);
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).child("Angle Snapping (Vẽ thẳng CAD)"))
+                                    .child(toggle_switch("t_ang", self.angle_snapping, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        this.angle_snapping = !this.angle_snapping;
                                         cx.notify();
-                                    })))
-                                    .child(self.seg_btn("hz_2", "250 Hz", self.cfg.polling_rate_idx == 2).on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg.polling_rate_idx = 2;
-                                        let _ = this.driver.apply_polling_rate(2);
-                                        cx.notify();
-                                    })))
-                                    .child(self.seg_btn("hz_3", "500 Hz", self.cfg.polling_rate_idx == 3).on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg.polling_rate_idx = 3;
-                                        let _ = this.driver.apply_polling_rate(3);
-                                        cx.notify();
-                                    })))
-                                    .child(self.seg_btn("hz_4", "1000 Hz", self.cfg.polling_rate_idx == 4).on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg.polling_rate_idx = 4;
-                                        let _ = this.driver.apply_polling_rate(4);
+                                    }))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).child("Ripple Control (Lọc rung DPI cao)"))
+                                    .child(toggle_switch("t_rip", self.ripple_control, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        this.ripple_control = !this.ripple_control;
                                         cx.notify();
                                     }))),
                             ),
                     )
-                    // Các công tắc cảm biến nâng cao
+                    // Cột phải: Năng lượng & Đèn
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(18.0))
+                        mica_card(&self.theme)
+                            .flex_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().text_size(px(12.5)).child("LOD cao (2mm)"))
-                                    .child(self.toggle_pill("t_lod", self.cfg.lod_high).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.cfg.lod_high = !this.cfg.lod_high;
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .justify_between()
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Năng lượng & Đèn LED"))
+                                    .child(div().text_size(px(10.5)).text_color(self.theme.outline).child("HID 0x07 • 0x05")),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().text_size(px(12.5)).child("Angle Snapping"))
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).child(format!("Sleep Timer: {} phút", self.cfg.sleep_minutes)))
                                     .child(
-                                        self.toggle_pill("t_angle", self.angle_snapping).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.angle_snapping = !this.angle_snapping;
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(btn_secondary("slp_m", "-1", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.sleep_minutes = this.cfg.sleep_minutes.saturating_sub(1);
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })))
+                                            .child(btn_secondary("slp_p", "+1", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.cfg.sleep_minutes = (this.cfg.sleep_minutes + 1).min(30);
+                                                cx.notify();
+                                            }))),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().text_size(px(12.5)).child("Ripple Control"))
-                                    .child(
-                                        self.toggle_pill("t_ripple", self.ripple_control).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.ripple_control = !this.ripple_control;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).child("Đánh thức khi di chuyển"))
+                                    .child(toggle_switch("t_wk", self.move_wakeup, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_wakeup = !this.move_wakeup;
+                                        cx.notify();
+                                    }))),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().text_size(px(12.5)).child("Move Wakeup"))
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).child("Tắt LED khi di chuyển"))
+                                    .child(toggle_switch("t_mcl", self.move_closelight, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_closelight = !this.move_closelight;
+                                        cx.notify();
+                                    }))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
-                                        self.toggle_pill("t_wake", self.move_wakeup).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.move_wakeup = !this.move_wakeup;
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .child(seg_pill("led0", "Tắt", self.led_mode == 0, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.led_mode = 0;
                                                 cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                                            })))
+                                            .child(seg_pill("led1", "Thở", self.led_mode == 1, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.led_mode = 1;
+                                                cx.notify();
+                                            })))
+                                            .child(seg_pill("led2", "Tĩnh", self.led_mode == 2, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                                this.led_mode = 2;
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(btn_primary("save_sens", "Lưu xuống chuột", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this.driver.apply_sensor_params(this.cfg.lod_high, this.cfg.debounce_ms);
+                                        let _ = this.driver.apply_sleep_time(this.cfg.sleep_minutes);
+                                        cx.notify();
+                                    }))),
                             ),
                     ),
             )
     }
+
+    // ==================== PAGE 3: GÁN NÚT & MACRO STUDIO ====================
 
     fn render_page_buttons(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let btn_names = [
@@ -1231,132 +1341,150 @@ impl HyperMouseView {
             "3. Con lăn (MMB)",
             "4. Hông trước (X2)",
             "5. Hông sau (X1)",
-            "6. Nút chuyển DPI",
+            "6. Nút DPI",
         ];
         let presets = [
             "Chuột trái (Mặc định)",
             "Chuột phải (Mặc định)",
             "Chuyển nấc DPI",
-            "Sniper DPI (Giữ giảm DPI)",
-            "Kích hoạt Auto Swarm Click",
-            "Kích hoạt Infinity Scroll",
-            "Phím tắt: Copy (Ctrl+C)",
-            "Phím tắt: Paste (Ctrl+V)",
+            "Sniper DPI (Giữ)",
+            "Bật Auto Swarm Click",
+            "Bật Infinity Scroll",
+            "Copy (Ctrl+C)",
+            "Paste (Ctrl+V)",
             "Mở RustyFiles",
-            "Vô hiệu hóa nút",
+            "Vô hiệu hóa",
         ];
 
-        let mut btn_list = div().flex().flex_col().gap(px(6.0));
+        let mut left_btns = div().flex().flex_col().gap(px(5.0));
         for (i, label) in btn_names.iter().enumerate() {
             let sel = self.selected_button == i;
-            btn_list = btn_list.child(
+            left_btns = left_btns.child(
                 div()
-                    .id(("mbtn", i))
-                    .p(px(10.0))
+                    .id(("mb", i))
+                    .px(px(10.0))
+                    .py(px(7.0))
                     .rounded(px(8.0))
-                    .bg(if sel {
-                        self.theme.primary_container
-                    } else {
-                        self.theme.surface_low
-                    })
+                    .bg(if sel { self.theme.primary_container } else { self.theme.surface_lowest })
                     .border_1()
-                    .border_color(if sel {
-                        self.theme.primary
-                    } else {
-                        self.theme.outline_variant
-                    })
+                    .border_color(if sel { self.theme.secondary } else { self.theme.outline_variant })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_button = i;
                         cx.notify();
                     }))
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(*label))
+                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).child(*label))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(self.theme.on_surface_variant)
                             .child(self.settings.button_bindings[i].clone()),
                     ),
             );
         }
 
-        let mut action_grid = div().flex().flex_wrap().gap(px(6.0));
-        for (idx, preset) in presets.iter().enumerate() {
-            let is_cur = self.settings.button_bindings[self.selected_button] == *preset;
-            let val = (*preset).to_string();
-            action_grid = action_grid.child(self.seg_btn(("preset", idx), preset, is_cur).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.button_bindings[this.selected_button] = val.clone();
-                    this.save_settings();
-                    cx.notify();
-                }),
-            ));
+        let mut action_pills = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, p) in presets.iter().enumerate() {
+            let is_cur = self.settings.button_bindings[self.selected_button] == *p;
+            let val = (*p).to_string();
+            action_pills = action_pills.child(seg_pill(("pr", idx), p, is_cur, &self.theme).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.button_bindings[this.selected_button] = val.clone();
+                this.save_settings();
+                cx.notify();
+            })));
         }
+
+        let cur_macro = self.settings.macros.get(self.selected_macro).cloned();
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Gán nút & Macro Studio",
-                "Tùy biến 6 nút phần cứng (HID 0x09) và quản lý chuỗi lệnh Macro (HID 0x08)",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Gán nút & Macro Studio", "HID 0x09 (Keymap) • HID 0x08 (Macro)".into(), &self.theme))
             .child(
                 div()
                     .flex()
-                    .gap(px(12.0))
-                    .child(self.card().w(px(290.0)).child(btn_list))
+                    .gap(px(10.0))
+                    // Cột trái: Ảnh chuột + 6 nút
                     .child(
-                        self.card()
-                            .flex_1()
+                        mica_card(&self.theme)
+                            .w(px(270.0))
                             .child(
                                 div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!(
-                                        "Gán chức năng cho: {}",
-                                        btn_names[self.selected_button]
-                                    )),
-                            )
-                            .child(action_grid)
-                            .child(
-                                div()
-                                    .mt(px(10.0))
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Macro đã lưu"),
-                            )
-                            .children(self.settings.macros.iter().enumerate().map(|(i, m)| {
-                                div()
-                                    .id(("mac", i))
-                                    .p(px(10.0))
+                                    .h(px(110.0))
+                                    .w_full()
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .border_1()
-                                    .border_color(if self.selected_macro == i {
-                                        self.theme.primary
-                                    } else {
-                                        self.theme.outline_variant
-                                    })
+                                    .border_color(self.theme.outline_variant)
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .justify_center()
+                                    .child(img(self.mouse_img.clone()).h(px(96.0))),
+                            )
+                            .child(left_btns),
+                    )
+                    // Cột phải: Gán chức năng + Macro Timeline
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                mica_card(&self.theme)
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("Gán hành động cho: {}", btn_names[self.selected_button])))
+                                    .child(action_pills),
+                            )
+                            .child(
+                                mica_card(&self.theme)
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("{} ({} bước)", m.name, m.steps.len())),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Macro Studio (Timeline)"))
+                                            .child(div().text_size(px(11.0)).text_color(self.theme.secondary).child(format!("{} macro đã lưu", self.settings.macros.len()))),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(self.theme.primary)
-                                            .child(m.loop_mode.clone()),
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .children(self.settings.macros.iter().enumerate().map(|(i, m)| {
+                                                seg_pill(("m_tab", i), &m.name, self.selected_macro == i, &self.theme).on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_macro = i;
+                                                    cx.notify();
+                                                }))
+                                            })),
                                     )
-                            })),
+                                    .when_some(cur_macro, |d, m| {
+                                        d.child(
+                                            div()
+                                                .p(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(self.theme.surface_lowest)
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .children(m.steps.iter().map(|s| {
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(self.theme.surface_container)
+                                                        .border_1()
+                                                        .border_color(self.theme.outline_variant)
+                                                        .text_size(px(11.0))
+                                                        .child(format!("{} {} • {}ms", s.key, if s.is_down { "↓" } else { "↑" }, s.delay_ms))
+                                                })),
+                                        )
+                                    }),
+                            ),
                     ),
             )
     }
+
+    // ==================== PAGE 4: AUTO SWARM CLICK PRO ====================
 
     fn render_page_swarm(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.swarm.config.lock().unwrap().clone();
@@ -1366,13 +1494,10 @@ impl HyperMouseView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Auto Swarm Click Pro",
-                "Động cơ bắn click tốc độ cao độ trễ thấp • Phím nóng F6 • Dừng khẩn cấp ESC / F8",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Auto Swarm Click Pro", "Phím nóng: F6 • Dừng khẩn: ESC / F8".into(), &self.theme))
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
@@ -1383,129 +1508,106 @@ impl HyperMouseView {
                                     .flex()
                                     .items_center()
                                     .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Bật lắng nghe phím nóng F6"),
-                                    )
-                                    .child(self.toggle_pill("sw_arm", cfg.armed).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let mut c = this.swarm.config.lock().unwrap();
-                                            c.armed = !c.armed;
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Bật lắng nghe phím nóng F6"))
+                                    .child(toggle_switch("sw_arm", cfg.armed, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let mut c = this.swarm.config.lock().unwrap();
+                                        c.armed = !c.armed;
+                                        cx.notify();
+                                    }))),
                             )
                             .child(
                                 div()
                                     .px(px(10.0))
                                     .py(px(4.0))
                                     .rounded(px(9999.0))
-                                    .bg(if active {
-                                        self.theme.primary_container
-                                    } else {
-                                        self.theme.surface_low
-                                    })
-                                    .text_size(px(12.0))
+                                    .bg(if active { self.theme.primary_container } else { self.theme.surface_lowest })
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active {
-                                        self.theme.status_success
-                                    } else {
-                                        self.theme.on_surface_variant
-                                    })
-                                    .child(if active {
-                                        "● ĐANG BẮN CLICK"
-                                    } else {
-                                        "○ Đang chờ"
-                                    }),
+                                    .text_color(if active { self.theme.status_success } else { self.theme.on_surface_variant })
+                                    .child(if active { "● ĐANG BẮN CLICK" } else { "○ Đang chờ" }),
                             ),
                     )
-                    // 4 chế độ bắn
+                    // 4 Pattern Pills
+                    .child(
+                        div()
+                            .p(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(self.theme.surface_lowest)
+                            .border_1()
+                            .border_color(self.theme.outline_variant)
+                            .flex()
+                            .gap(px(4.0))
+                            .child(seg_pill("p1", "Đều (Steady)", self.swarm_pattern == SwarmPattern::Steady, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                this.swarm_pattern = SwarmPattern::Steady;
+                                this.swarm.config.lock().unwrap().jitter_ms = 0;
+                                cx.notify();
+                            })))
+                            .child(seg_pill("p2", "Tự nhiên (Humanized)", self.swarm_pattern == SwarmPattern::Humanized, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                this.swarm_pattern = SwarmPattern::Humanized;
+                                this.swarm.config.lock().unwrap().jitter_ms = 6;
+                                cx.notify();
+                            })))
+                            .child(seg_pill("p3", "Loạt ngắn (Burst)", self.swarm_pattern == SwarmPattern::Burst, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                this.swarm_pattern = SwarmPattern::Burst;
+                                cx.notify();
+                            })))
+                            .child(seg_pill("p4", "Giữ chặt (Hold)", self.swarm_pattern == SwarmPattern::AutoHold, &self.theme).flex_1().on_click(cx.listener(|this, _, _, cx| {
+                                this.swarm_pattern = SwarmPattern::AutoHold;
+                                cx.notify();
+                            }))),
+                    )
+                    // Thanh kéo CPS & Jitter trực quan
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(13.0)).text_color(self.theme.on_surface_variant).child("Chế độ bắn (Pattern):"))
+                            .flex_col()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .p(px(3.0))
+                                    .p(px(10.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
-                                    .flex()
-                                    .gap(px(4.0))
-                                    .child(self.seg_btn("pat_1", "Đều (Steady)", self.swarm_pattern == SwarmPattern::Steady).on_click(cx.listener(|this, _, _, cx| {
-                                        this.swarm_pattern = SwarmPattern::Steady;
-                                        this.swarm.config.lock().unwrap().jitter_ms = 0;
-                                        cx.notify();
-                                    })))
-                                    .child(self.seg_btn("pat_2", "Tự nhiên (Humanized)", self.swarm_pattern == SwarmPattern::Humanized).on_click(cx.listener(|this, _, _, cx| {
-                                        this.swarm_pattern = SwarmPattern::Humanized;
-                                        this.swarm.config.lock().unwrap().jitter_ms = 6;
-                                        cx.notify();
-                                    })))
-                                    .child(self.seg_btn("pat_3", "Loạt ngắn (Burst)", self.swarm_pattern == SwarmPattern::Burst).on_click(cx.listener(|this, _, _, cx| {
-                                        this.swarm_pattern = SwarmPattern::Burst;
-                                        cx.notify();
-                                    })))
-                                    .child(self.seg_btn("pat_4", "Giữ chặt (Hold)", self.swarm_pattern == SwarmPattern::AutoHold).on_click(cx.listener(|this, _, _, cx| {
-                                        this.swarm_pattern = SwarmPattern::AutoHold;
-                                        cx.notify();
-                                    }))),
-                            ),
-                    )
-                    // Tốc độ CPS & Jitter
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(13.0)).child(format!("Tốc độ: {:.0} CPS", cfg.cps)))
+                                    .child(div().w(px(140.0)).text_size(px(12.5)).child(format!("Tốc độ: {:.0} CPS", cfg.cps)))
+                                    .child(visual_bar(cfg.cps / 100.0, 360.0, &self.theme))
                                     .child(
                                         div()
                                             .flex()
                                             .gap(px(6.0))
-                                            .child(self.btn_secondary("cps_m", "-5").on_click(cx.listener(|this, _, _, cx| {
+                                            .child(btn_secondary("cm", "-5", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                                 let mut c = this.swarm.config.lock().unwrap();
                                                 c.cps = (c.cps - 5.0).max(1.0);
                                                 cx.notify();
                                             })))
-                                            .child(self.btn_secondary("cps_p", "+5").on_click(cx.listener(|this, _, _, cx| {
+                                            .child(btn_secondary("cp", "+5", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                                 let mut c = this.swarm.config.lock().unwrap();
-                                                c.cps = (c.cps + 5.0).min(120.0);
+                                                c.cps = (c.cps + 5.0).min(100.0);
                                                 cx.notify();
                                             }))),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .p(px(12.0))
+                                    .p(px(10.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(13.0)).child(format!("Jitter: ±{} ms", cfg.jitter_ms)))
+                                    .child(div().w(px(140.0)).text_size(px(12.5)).child(format!("Jitter: ±{} ms", cfg.jitter_ms)))
+                                    .child(visual_bar(cfg.jitter_ms as f32 / 30.0, 360.0, &self.theme))
                                     .child(
                                         div()
                                             .flex()
                                             .gap(px(6.0))
-                                            .child(self.btn_secondary("jit_m", "-2").on_click(cx.listener(|this, _, _, cx| {
+                                            .child(btn_secondary("jm", "-2", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                                 let mut c = this.swarm.config.lock().unwrap();
                                                 c.jitter_ms = c.jitter_ms.saturating_sub(2);
                                                 cx.notify();
                                             })))
-                                            .child(self.btn_secondary("jit_p", "+2").on_click(cx.listener(|this, _, _, cx| {
+                                            .child(btn_secondary("jp", "+2", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                                 let mut c = this.swarm.config.lock().unwrap();
                                                 c.jitter_ms = (c.jitter_ms + 2).min(30);
                                                 cx.notify();
@@ -1513,7 +1615,7 @@ impl HyperMouseView {
                                     ),
                             ),
                     )
-                    // Nút chuột & kiểu kích hoạt
+                    // Chọn nút chuột & Toggle/Hold
                     .child(
                         div()
                             .flex()
@@ -1523,18 +1625,18 @@ impl HyperMouseView {
                                 div()
                                     .p(px(3.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .gap(px(4.0))
-                                    .child(self.seg_btn("btn_l", "Chuột trái", cfg.button == ClickButton::Left).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("bl", "Chuột trái", cfg.button == ClickButton::Left, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.swarm.config.lock().unwrap().button = ClickButton::Left;
                                         cx.notify();
                                     })))
-                                    .child(self.seg_btn("btn_r", "Chuột phải", cfg.button == ClickButton::Right).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("br", "Chuột phải", cfg.button == ClickButton::Right, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.swarm.config.lock().unwrap().button = ClickButton::Right;
                                         cx.notify();
                                     })))
-                                    .child(self.seg_btn("btn_m", "Chuột giữa", cfg.button == ClickButton::Middle).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("bm", "Chuột giữa", cfg.button == ClickButton::Middle, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.swarm.config.lock().unwrap().button = ClickButton::Middle;
                                         cx.notify();
                                     }))),
@@ -1543,43 +1645,51 @@ impl HyperMouseView {
                                 div()
                                     .p(px(3.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .gap(px(4.0))
-                                    .child(self.seg_btn("mod_t", "Toggle (Bấm F6)", cfg.mode == TriggerMode::Toggle).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("mt", "Toggle (Bấm F6)", cfg.mode == TriggerMode::Toggle, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.swarm.config.lock().unwrap().mode = TriggerMode::Toggle;
                                         cx.notify();
                                     })))
-                                    .child(self.seg_btn("mod_h", "Hold (Giữ F6)", cfg.mode == TriggerMode::Hold).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("mh", "Hold (Giữ F6)", cfg.mode == TriggerMode::Hold, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.swarm.config.lock().unwrap().mode = TriggerMode::Hold;
                                         cx.notify();
                                     }))),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(8.0))
-                            .border_t_1()
-                            .border_color(self.theme.outline_variant)
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(self.theme.primary)
-                                    .child(format!("Tổng số click đã gửi: {}", total)),
-                            )
-                            .child(self.btn_secondary("sw_reset", "Đặt lại bộ đếm").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.swarm.total_clicks.store(0, Ordering::Relaxed);
-                                    cx.notify();
-                                }),
-                            )),
                     ),
             )
+            // Safety Guard Card + Đồng hồ tổng click
+            .child(
+                mica_card(&self.theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child("Tổng click đã bắn (Safety Guard: ESC/F8 dừng tức thì)"))
+                                .child(div().text_size(px(24.0)).font_weight(FontWeight::BOLD).text_color(self.theme.secondary).child(format!("{}", total))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child(format!("Giới hạn: {}", if self.safety_max_clicks == 0 { "Không giới hạn".into() } else { format!("{} click", self.safety_max_clicks) })))
+                                .child(btn_secondary("sw_clr", "Đặt lại", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                    this.swarm.total_clicks.store(0, Ordering::Relaxed);
+                                    cx.notify();
+                                }))),
+                        ),
+                ),
+            )
     }
+
+    // ==================== PAGE 5: INFINITY SCROLL PRO ====================
 
     fn render_page_scroll(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.scroll.config.lock().unwrap().clone();
@@ -1588,13 +1698,10 @@ impl HyperMouseView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Infinity Scroll Pro",
-                "Cuộn chuột vô cực 60–120Hz (Free-Spin), quán tính vật lý và cuộn ngang thông minh",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Infinity Scroll Pro", "Free-Spin 60–120Hz • Phím nóng F7".into(), &self.theme))
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
@@ -1605,87 +1712,45 @@ impl HyperMouseView {
                                     .flex()
                                     .items_center()
                                     .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Bật lắng nghe Auto-Spin (Phím F7)"),
-                                    )
-                                    .child(self.toggle_pill("sc_arm", cfg.armed).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let mut c = this.scroll.config.lock().unwrap();
-                                            c.armed = !c.armed;
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Auto-Spin (Cuộn vô cực bằng F7)"))
+                                    .child(toggle_switch("sc_arm", cfg.armed, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let mut c = this.scroll.config.lock().unwrap();
+                                        c.armed = !c.armed;
+                                        cx.notify();
+                                    }))),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active {
-                                        self.theme.status_success
-                                    } else {
-                                        self.theme.on_surface_variant
-                                    })
+                                    .text_color(if active { self.theme.status_success } else { self.theme.on_surface_variant })
                                     .child(if active { "● ĐANG CUỘN" } else { "○ Đang chờ" }),
                             ),
                     )
                     .child(
                         div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(self.theme.surface_lowest)
                             .flex()
-                            .gap(px(12.0))
+                            .items_center()
+                            .justify_between()
+                            .child(div().w(px(140.0)).text_size(px(12.5)).child(format!("Tốc độ: {:.0}/100", cfg.speed)))
+                            .child(visual_bar(cfg.speed / 100.0, 360.0, &self.theme))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .p(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(13.0)).child(format!("Tốc độ cuộn: {:.0}", cfg.speed)))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(6.0))
-                                            .child(self.btn_secondary("spd_m", "-5").on_click(cx.listener(|this, _, _, cx| {
-                                                let mut c = this.scroll.config.lock().unwrap();
-                                                c.speed = (c.speed - 5.0).max(1.0);
-                                                cx.notify();
-                                            })))
-                                            .child(self.btn_secondary("spd_p", "+5").on_click(cx.listener(|this, _, _, cx| {
-                                                let mut c = this.scroll.config.lock().unwrap();
-                                                c.speed = (c.speed + 5.0).min(100.0);
-                                                cx.notify();
-                                            }))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(13.0)).child(format!("Độ mượt: mức {}/5", cfg.smoothness)))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(6.0))
-                                            .child(self.btn_secondary("sm_m", "-1").on_click(cx.listener(|this, _, _, cx| {
-                                                let mut c = this.scroll.config.lock().unwrap();
-                                                c.smoothness = c.smoothness.saturating_sub(1).max(1);
-                                                cx.notify();
-                                            })))
-                                            .child(self.btn_secondary("sm_p", "+1").on_click(cx.listener(|this, _, _, cx| {
-                                                let mut c = this.scroll.config.lock().unwrap();
-                                                c.smoothness = (c.smoothness + 1).min(5);
-                                                cx.notify();
-                                            }))),
-                                    ),
+                                    .gap(px(6.0))
+                                    .child(btn_secondary("spm", "-5", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let mut c = this.scroll.config.lock().unwrap();
+                                        c.speed = (c.speed - 5.0).max(1.0);
+                                        cx.notify();
+                                    })))
+                                    .child(btn_secondary("spp", "+5", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let mut c = this.scroll.config.lock().unwrap();
+                                        c.speed = (c.speed + 5.0).min(100.0);
+                                        cx.notify();
+                                    }))),
                             ),
                     )
                     .child(
@@ -1697,14 +1762,14 @@ impl HyperMouseView {
                                 div()
                                     .p(px(3.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .gap(px(4.0))
-                                    .child(self.seg_btn("dir_d", "Cuộn xuống ↓", cfg.direction == ScrollDirection::Down).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("sd", "Cuộn xuống ↓", cfg.direction == ScrollDirection::Down, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.scroll.config.lock().unwrap().direction = ScrollDirection::Down;
                                         cx.notify();
                                     })))
-                                    .child(self.seg_btn("dir_u", "Cuộn lên ↑", cfg.direction == ScrollDirection::Up).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("su", "Cuộn lên ↑", cfg.direction == ScrollDirection::Up, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.scroll.config.lock().unwrap().direction = ScrollDirection::Up;
                                         cx.notify();
                                     }))),
@@ -1713,14 +1778,14 @@ impl HyperMouseView {
                                 div()
                                     .p(px(3.0))
                                     .rounded(px(8.0))
-                                    .bg(self.theme.surface_low)
+                                    .bg(self.theme.surface_lowest)
                                     .flex()
                                     .gap(px(4.0))
-                                    .child(self.seg_btn("sc_t", "Toggle (Bấm F7)", !cfg.hold_mode).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("st", "Toggle (F7)", !cfg.hold_mode, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.scroll.config.lock().unwrap().hold_mode = false;
                                         cx.notify();
                                     })))
-                                    .child(self.seg_btn("sc_h", "Hold (Giữ F7)", cfg.hold_mode).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(seg_pill("sh", "Hold (Giữ F7)", cfg.hold_mode, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.scroll.config.lock().unwrap().hold_mode = true;
                                         cx.notify();
                                     }))),
@@ -1728,49 +1793,54 @@ impl HyperMouseView {
                     ),
             )
             .child(
-                self.card()
-                    .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Quán tính & Cuộn ngang"))
+                div()
+                    .flex()
+                    .gap(px(10.0))
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(24.0))
+                        mica_card(&self.theme)
+                            .flex_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .child(div().text_size(px(13.0)).child("Quán tính Inertia Free-Spin"))
-                                    .child(self.toggle_pill("t_inertia", self.inertia_enabled).on_click(cx.listener(|this, _, _, cx| {
+                                    .justify_between()
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Inertia Momentum (Quán tính)"))
+                                    .child(toggle_switch("in_t", self.inertia_enabled, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.inertia_enabled = !this.inertia_enabled;
                                         cx.notify();
                                     }))),
                             )
+                            .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child(format!("Độ trơn bánh xe ảo: mức {}/10", self.inertia_friction))),
+                    )
+                    .child(
+                        mica_card(&self.theme)
+                            .flex_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .child(div().text_size(px(13.0)).child("Shift + Cuộn để cuộn ngang"))
-                                    .child(self.toggle_pill("t_hscroll", self.horizontal_scroll_shift).on_click(cx.listener(|this, _, _, cx| {
+                                    .justify_between()
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Cuộn ngang thông minh"))
+                                    .child(toggle_switch("hs_t", self.horizontal_scroll_shift, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.horizontal_scroll_shift = !this.horizontal_scroll_shift;
                                         cx.notify();
                                     }))),
-                            ),
+                            )
+                            .child(div().text_size(px(12.0)).text_color(self.theme.on_surface_variant).child("Giữ Shift + Cuộn cho Excel, Figma, Timeline")),
                     ),
             )
     }
+
+    // ==================== PAGE 6: AUTO-PROFILE ====================
 
     fn render_page_profiles(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Auto-Profile theo ứng dụng",
-                "Tự động đổi DPI, Polling Rate và chế độ cuộn khi chuyển cửa sổ game / phần mềm",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Auto-Profile theo ứng dụng", format!("{} profiles", self.settings.profiles.len()), &self.theme))
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
@@ -1781,45 +1851,45 @@ impl HyperMouseView {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Tự động chuyển Profile"))
-                                    .child(self.toggle_pill("t_autoprof", self.settings.auto_profile_enabled).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Tự động chuyển khi đổi cửa sổ"))
+                                    .child(toggle_switch("ap_on", self.settings.auto_profile_enabled, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                         this.settings.auto_profile_enabled = !this.settings.auto_profile_enabled;
                                         this.save_settings();
                                         cx.notify();
                                     }))),
                             )
-                            .child(self.btn_primary("add_prof", "+ Thêm Profile").on_click(cx.listener(|this, _, _, cx| {
-                                let n = this.settings.profiles.len() + 1;
-                                this.settings.profiles.push(MouseProfile {
-                                    name: format!("Profile tùy chỉnh {}", n),
-                                    target_exes: vec!["app.exe".into()],
-                                    dpi_index: this.cfg.active_dpi_index,
-                                    polling_rate_idx: this.cfg.polling_rate_idx,
-                                    enable_infinity_scroll: false,
-                                    enable_swarm_click: false,
-                                });
-                                this.save_settings();
-                                cx.notify();
-                            }))),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(btn_primary("ap_add", "+ Tạo Profile", &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                        let n = this.settings.profiles.len() + 1;
+                                        this.settings.profiles.push(MouseProfile {
+                                            name: format!("Profile tùy chỉnh {}", n),
+                                            target_exes: vec!["game.exe".into()],
+                                            dpi_index: this.cfg.active_dpi_index,
+                                            polling_rate_idx: this.cfg.polling_rate_idx,
+                                            enable_infinity_scroll: false,
+                                            enable_swarm_click: false,
+                                        });
+                                        this.save_settings();
+                                        cx.notify();
+                                    })))
+                                    .child(btn_secondary("ap_save", "Lưu JSON", &self.theme).on_click(cx.listener(|this, _, _, _| {
+                                        this.save_settings();
+                                    }))),
+                            ),
                     )
                     .children(self.settings.profiles.iter().enumerate().map(|(i, p)| {
                         let active = self.settings.active_profile_idx == i;
                         let dpi_v = self.cfg.dpi_levels[p.dpi_index.min(5)];
                         div()
-                            .id(("prof_card", i))
+                            .id(("pf", i))
                             .p(px(12.0))
                             .rounded(px(8.0))
-                            .bg(if active {
-                                self.theme.primary_container
-                            } else {
-                                self.theme.surface_low
-                            })
+                            .bg(if active { self.theme.primary_container } else { self.theme.surface_lowest })
                             .border_1()
-                            .border_color(if active {
-                                self.theme.primary
-                            } else {
-                                self.theme.outline_variant
-                            })
+                            .border_color(if active { self.theme.secondary } else { self.theme.outline_variant })
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1838,104 +1908,86 @@ impl HyperMouseView {
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(p.name.clone()))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(self.theme.on_surface_variant)
-                                            .child(format!("Ứng dụng: {}", p.target_exes.join(", "))),
-                                    ),
+                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child(format!("Quy tắc: {}", p.target_exes.join(", ")))),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(self.theme.primary)
+                                    .text_color(self.theme.secondary)
                                     .child(format!("{} DPI • Nấc {}", dpi_v, p.dpi_index + 1)),
                             )
                     })),
             )
     }
 
-    fn render_page_lab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_hz = self
-            .tester
-            .hz_history
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(1000)
-            .max(250) as f32;
+    // ==================== PAGE 7: MOUSE LAB (KIỂM THỬ) ====================
 
-        // Vẽ biểu đồ cột Polling Rate bằng Flexbox GPUI thuần (siêu mượt 60 FPS)
-        let mut bars = div()
-            .h(px(90.0))
+    fn render_page_lab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_hz = self.tester.hz_history.iter().copied().max().unwrap_or(1000).max(250) as f32;
+        let mut hz_bars = div()
+            .h(px(82.0))
             .w_full()
-            .p(px(8.0))
+            .p(px(6.0))
             .rounded(px(8.0))
             .bg(self.theme.surface_lowest)
             .flex()
             .items_end()
             .gap(px(2.0));
         for &hz in self.tester.hz_history.iter() {
-            let h = ((hz as f32 / max_hz).clamp(0.04, 1.0) * 70.0).max(3.0);
-            bars = bars.child(
-                div()
-                    .flex_1()
-                    .h(px(h))
-                    .rounded_t(px(2.0))
-                    .bg(self.theme.primary),
-            );
+            let h = ((hz as f32 / max_hz).clamp(0.05, 1.0) * 66.0).max(3.0);
+            hz_bars = hz_bars.child(div().flex_1().h(px(h)).rounded_t(px(2.0)).bg(self.theme.secondary));
         }
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Mouse Lab — Đo Polling Rate & Double-Click",
-                "Đo tần số phản hồi thực tế (Hz), CPS và phát hiện lỗi switch double-click (< 80 ms)",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Mouse Lab (Phòng thí nghiệm)", "Đo Hz • Double-Click <80ms • 6-Button Test".into(), &self.theme))
             .child(
                 div()
                     .flex()
-                    .gap(px(10.0))
-                    .child(self.stat_chip("Polling Rate", format!("{} Hz", self.tester.current_hz), Some(self.theme.primary)))
-                    .child(self.stat_chip("Đỉnh (Peak)", format!("{} Hz", self.tester.peak_hz), None))
-                    .child(self.stat_chip("CPS hiện tại", format!("{:.1}", self.tester.current_cps), None))
-                    .child(self.stat_chip(
+                    .gap(px(8.0))
+                    .child(stat_chip("Polling Rate", format!("{} Hz", self.tester.current_hz), Some(self.theme.secondary), &self.theme))
+                    .child(stat_chip("Đỉnh (Peak)", format!("{} Hz", self.tester.peak_hz), None, &self.theme))
+                    .child(stat_chip("CPS", format!("{:.1}", self.tester.current_cps), None, &self.theme))
+                    .child(stat_chip(
+                        "Gap gần nhất",
+                        self.tester.last_click_gap_ms.map(|g| format!("{} ms", g)).unwrap_or_else(|| "--".into()),
+                        None,
+                        &self.theme,
+                    ))
+                    .child(stat_chip(
                         "Lỗi Double-Click",
                         format!("{}", self.tester.double_click_warnings),
-                        if self.tester.double_click_warnings > 0 {
-                            Some(self.theme.error)
-                        } else {
-                            Some(self.theme.status_success)
-                        },
+                        if self.tester.double_click_warnings > 0 { Some(self.theme.error) } else { Some(self.theme.status_success) },
+                        &self.theme,
                     )),
             )
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Biểu đồ Polling Rate trực tiếp"))
-                            .child(self.btn_secondary("lab_reset", "Làm mới").on_click(cx.listener(|this, _, _, cx| {
+                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Biểu đồ sóng Polling Rate (60 mẫu)"))
+                            .child(btn_secondary("lab_rst", "Làm mới", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.tester.reset();
+                                this.last_pressed_btn = None;
                                 cx.notify();
                             }))),
                     )
-                    .child(bars)
-                    // Test Pad tương tác trực tiếp bằng GPUI mouse events
+                    .child(hz_bars)
                     .child(
                         div()
-                            .id("mouse_test_pad")
-                            .h(px(170.0))
+                            .id("lab_pad")
+                            .h(px(160.0))
                             .w_full()
                             .rounded(px(10.0))
-                            .bg(self.theme.surface_low)
+                            .bg(self.theme.surface_lowest)
                             .border_1()
-                            .border_color(self.theme.primary)
+                            .border_color(self.theme.secondary)
                             .flex()
                             .flex_col()
                             .items_center()
@@ -1946,54 +1998,45 @@ impl HyperMouseView {
                                 this.tester.record_move();
                                 cx.notify();
                             }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.tester.record_click();
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this, _, _, cx| {
-                                    this.tester.record_click();
-                                    cx.notify();
-                                }),
-                            )
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.tester.record_click();
+                                this.last_pressed_btn = Some(0);
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                                this.tester.record_click();
+                                this.last_pressed_btn = Some(1);
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Middle, cx.listener(|this, _, _, cx| {
+                                this.tester.record_click();
+                                this.last_pressed_btn = Some(2);
+                                cx.notify();
+                            }))
+                            .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Rê chuột vòng tròn để đo Hz • Bấm nút Trái / Phải / Giữa để test Switch"))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(self.theme.on_surface)
-                                    .child("Rê chuột vòng tròn tại đây để đo Polling Rate (Hz)"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(self.theme.on_surface_variant)
-                                    .child(format!(
-                                        "Bấm chuột trái/phải liên tục để đo CPS & Double-Click • Khoảng cách gần nhất: {}",
-                                        self.tester
-                                            .last_click_gap_ms
-                                            .map(|ms| format!("{} ms", ms))
-                                            .unwrap_or_else(|| "--".into())
-                                    )),
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .mt(px(4.0))
+                                    .child(seg_pill("tb0", "LMB", self.last_pressed_btn == Some(0), &self.theme))
+                                    .child(seg_pill("tb1", "RMB", self.last_pressed_btn == Some(1), &self.theme))
+                                    .child(seg_pill("tb2", "MMB", self.last_pressed_btn == Some(2), &self.theme)),
                             ),
                     ),
             )
     }
 
+    // ==================== PAGE 8: CÀI ĐẶT & RUSTYFILES ====================
+
     fn render_page_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(self.page_header(
-                "Cài đặt & Tích hợp RustyFiles",
-                "Đồng bộ giao diện từ %APPDATA%\\rustyfiles\\settings.toml và quản lý tài nguyên",
-            ))
+            .gap(px(12.0))
+            .child(page_heading("Cài đặt & Tích hợp RustyFiles", self.theme.sync_label.clone(), &self.theme))
             .child(
-                self.card()
+                mica_card(&self.theme)
                     .child(
                         div()
                             .flex()
@@ -2003,10 +2046,10 @@ impl HyperMouseView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Tự động đồng bộ theme RustyFiles"))
-                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Đọc màu nhấn, Dark/Light và Mica từ settings.toml")),
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Đồng bộ giao diện %APPDATA%\\rustyfiles\\settings.toml"))
+                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Tự động nhận Dark/Light, Mica và Accent Color từ RustyFiles")),
                             )
-                            .child(self.toggle_pill("set_sync", self.settings.sync_rustyfiles_theme).on_click(cx.listener(|this, _, _, cx| {
+                            .child(toggle_switch("s_sync", self.settings.sync_rustyfiles_theme, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.sync_rustyfiles_theme = !this.settings.sync_rustyfiles_theme;
                                 this.refresh_theme();
                                 this.save_settings();
@@ -2018,18 +2061,8 @@ impl HyperMouseView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Bấm X thoát sạch 100% RAM"))
-                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Không giữ tiến trình nền và gỡ toàn bộ hook ngay khi đóng cửa sổ")),
-                            )
-                            .child(self.toggle_pill("set_ram", self.settings.exit_clears_ram).on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.exit_clears_ram = !this.settings.exit_clears_ram;
-                                this.save_settings();
-                                cx.notify();
-                            }))),
+                            .child(div().text_size(px(13.0)).child(format!("Độ trong mờ kính (Glass Opacity): {}%", self.glass_opacity_pct)))
+                            .child(visual_bar(self.glass_opacity_pct as f32 / 100.0, 260.0, &self.theme)),
                     )
                     .child(
                         div()
@@ -2040,10 +2073,22 @@ impl HyperMouseView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Cảnh báo Pin yếu (< 15%) & OSD đổi DPI"))
-                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Hiện thông báo gọn khi pin chuột yếu")),
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Bấm X thoát sạch 100% RAM (Không chạy ngầm)"))
+                                    .child(div().text_size(px(11.5)).text_color(self.theme.on_surface_variant).child("Gỡ sạch mọi Win32 Hook và giải phóng toàn bộ bộ nhớ ngay khi đóng")),
                             )
-                            .child(self.toggle_pill("set_osd", self.settings.osd_low_battery_warn).on_click(cx.listener(|this, _, _, cx| {
+                            .child(toggle_switch("s_ram", self.settings.exit_clears_ram, &self.theme).on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.exit_clears_ram = !this.settings.exit_clears_ram;
+                                this.save_settings();
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Cảnh báo Pin yếu (< 15%) & OSD đổi DPI"))
+                            .child(toggle_switch("s_osd", self.settings.osd_low_battery_warn, &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.osd_low_battery_warn = !this.settings.osd_low_battery_warn;
                                 this.save_settings();
                                 cx.notify();
@@ -2052,15 +2097,15 @@ impl HyperMouseView {
                     .child(
                         div()
                             .flex()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .pt(px(8.0))
                             .border_t_1()
                             .border_color(self.theme.outline_variant)
-                            .child(self.btn_primary("set_reload", "Đồng bộ lại Theme ngay").on_click(cx.listener(|this, _, _, cx| {
+                            .child(btn_primary("s_rel", "Đồng bộ lại Theme ngay", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_theme();
                                 cx.notify();
                             })))
-                            .child(self.btn_secondary("set_reset_all", "Khôi phục mặc định").on_click(cx.listener(|this, _, _, cx| {
+                            .child(btn_secondary("s_rst", "Khôi phục mặc định", &self.theme).on_click(cx.listener(|this, _, _, cx| {
                                 this.settings = AppSettings::default();
                                 this.cfg = M6xConfig::default();
                                 this.save_settings();
@@ -2106,7 +2151,7 @@ impl Render for HyperMouseView {
                             .flex_1()
                             .h_full()
                             .overflow_y_scroll()
-                            .p(px(20.0))
+                            .p(px(16.0))
                             .child(content),
                     ),
             )

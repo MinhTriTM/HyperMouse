@@ -7,6 +7,7 @@ mod profiles;
 mod swarm_click;
 mod tester;
 mod theme;
+mod widgets;
 
 use app::HyperMouseView;
 use gpui::{
