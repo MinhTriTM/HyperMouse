@@ -1,16 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
 mod hid_m6x;
 mod infinity_scroll;
-mod rusty_theme;
+mod profiles;
 mod swarm_click;
 mod tester;
-mod ui;
+mod theme;
 
-use ui::HyperMouseApp;
+use app::HyperMouseView;
+use gpui::{
+    px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions,
+};
 
-fn main() -> eframe::Result<()> {
-    // Đọc tham số --theme chuẩn Addon RustyFiles
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut cli_theme = None;
     let mut i = 1;
@@ -23,17 +27,21 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("HyperMouse — RustyFiles Add-on")
-            .with_inner_size([920.0, 600.0])
-            .with_min_inner_size([760.0, 500.0]),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "HyperMouse",
-        options,
-        Box::new(move |cc| Ok(Box::new(HyperMouseApp::new(cc, cli_theme)))),
-    )
+    Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
+        let theme_arg = cli_theme.clone();
+        let _ = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("HyperMouse — RustyFiles Add-on".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_background: WindowBackgroundAppearance::Blurred,
+                ..Default::default()
+            },
+            move |_window, cx| cx.new(|cx| HyperMouseView::new(theme_arg, cx)),
+        );
+    });
 }
