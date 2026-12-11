@@ -28,9 +28,10 @@ fn main() {
     }
 
     Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
+        cx.activate(true);
         let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
         let theme_arg = cli_theme.clone();
-        let _ = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -42,6 +43,7 @@ fn main() {
                 ..Default::default()
             },
             move |_window, cx| cx.new(|cx| HyperMouseView::new(theme_arg, cx)),
-        );
+        )
+        .detach();
     });
 }
