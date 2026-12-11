@@ -1,0 +1,28 @@
+[package]
+name = "hypermouse"
+version = "0.1.0"
+edition = "2021"
+description = "Tiện ích bổ sung chuẩn RustyFiles cho chuột Lenovo Legion M6X (HID Pin/DPI/Polling/LOD) + Auto Swarm Click + Infinity Scroll"
+authors = ["MinhTriTM"]
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+hidapi = "2.6"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+rand = "0.9"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
